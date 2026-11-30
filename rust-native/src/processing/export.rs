@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use crate::config::GifQualityMode;
+use crate::processing::spool::SpooledVideo;
 
 /// Windows: CREATE_NO_WINDOW (0x08000000) を付与してコンソールウィンドウを非表示にする
 #[cfg(target_os = "windows")]
@@ -166,8 +167,38 @@ pub fn format_extension(format: &str) -> &str {
         "GIF" => "gif",
         "MP4" => "mp4",
         "WEBM" => "webm",
+        "MP3" => "mp3",
+        "WAV" => "wav",
+        "FLAC" => "flac",
         _ => "bin",
     }
+}
+
+/// 録音済み WAV (ループバックのミックス形式) を音声ファイルに変換する。
+/// WAV も互換性のため 16bit PCM に変換して出力する。
+pub fn encode_audio(ffmpeg_path: &Path, wav_path: &Path, output_path: &Path, format: &str) -> Result<()> {
+    let codec_args: &[&str] = match format.to_uppercase().as_str() {
+        "MP3" => &["-c:a", "libmp3lame", "-b:a", "192k"],
+        "WAV" => &["-c:a", "pcm_s16le"],
+        "FLAC" => &["-c:a", "flac", "-sample_fmt", "s16"],
+        _ => anyhow::bail!("Unsupported audio format: {}", format),
+    };
+    let _ = std::fs::remove_file(output_path);
+    let mut cmd = cpu_throttled_command(ffmpeg_path);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(wav_path)
+        .args(["-vn"])
+        .args(codec_args)
+        .arg(output_path);
+    let out = cmd.output().context("Failed to run ffmpeg for audio")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "FFmpeg audio encoding failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    log::info!("Audio encoded: {}", output_path.display());
+    Ok(())
 }
 
 /// H.264 エンコーダの設定候補。
@@ -244,42 +275,64 @@ fn build_h264_encoder_candidates(encoders: &HashSet<String>) -> Vec<H264EncoderA
     detailed
 }
 
-/// Encode a series of RGBA frames into an MP4 using FFmpeg.
+/// ffmpeg を起動し、スプールのフレームを stdin に流し込みながら完了を待つ。
+/// 複製コマはここで展開されるので、ディスク上には実際に変化したフレームしか置かない。
+fn run_with_frames(mut cmd: Command, video: &SpooledVideo) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("Failed to start ffmpeg")?;
+    let stdin = child.stdin.take().context("ffmpeg stdin unavailable")?;
+    let (output, fed) = std::thread::scope(|s| {
+        let feeder = s.spawn(move || {
+            let mut w = std::io::BufWriter::with_capacity(4 * 1024 * 1024, stdin);
+            video.write_to(&mut w)
+            // w (stdin) を drop して EOF を通知
+        });
+        let output = child.wait_with_output();
+        (output, feeder.join())
+    });
+    let output = output.context("Failed to wait for ffmpeg")?;
+    // ffmpeg 自体が失敗した場合は stdin の broken pipe より ffmpeg 側のエラーを優先して返す
+    if output.status.success() {
+        fed.map_err(|_| anyhow::anyhow!("Frame feeder panicked"))??;
+    }
+    Ok(output)
+}
+
+/// 入力スプールの共通チェック
+fn check_video(video: &SpooledVideo) -> Result<()> {
+    if video.frame_count == 0 {
+        anyhow::bail!("No frames to encode");
+    }
+    if video.width < 2 || video.height < 2 {
+        anyhow::bail!(
+            "Frame dimensions too small for encoding: {}x{} (minimum 2x2)",
+            video.width,
+            video.height
+        );
+    }
+    Ok(())
+}
+
+/// Encode spooled RGBA frames into an MP4 using FFmpeg.
 /// Python 側 (video_encoder.py) と同じ方針で HW エンコーダを使用する。
-/// `ffmpeg_path` - path to the ffmpeg binary
-/// `frames` - list of (rgba_data, width, height) tuples
-/// `fps` - frames per second
-/// `output_path` - output .mp4 path
-/// `max_size_bytes` - optional file size limit (HW エンコーダではサイズ制御が難しいため best-effort)
+/// スプールファイルをそのまま rawvideo 入力として渡す (追加のコピーなし)。
+/// `max_size_bytes` - HW エンコーダではサイズ制御が難しいため未使用 (best-effort)
 pub fn encode_mp4(
     ffmpeg_path: &Path,
-    frames: &[(Vec<u8>, u32, u32)],
+    video: &SpooledVideo,
     fps: u32,
     output_path: &Path,
     _max_size_bytes: Option<u64>,
+    audio: Option<&Path>,
 ) -> Result<()> {
-    if frames.is_empty() {
-        anyhow::bail!("No frames to encode");
-    }
-
-    let (_, width, height) = &frames[0];
-    let width = *width;
-    let height = *height;
-
-    if width < 2 || height < 2 {
-        anyhow::bail!(
-            "Frame dimensions too small for encoding: {}x{} (minimum 2x2)",
-            width,
-            height
-        );
-    }
-
+    check_video(video)?;
+    let (width, height) = (video.width, video.height);
     log::info!(
         "Encoding MP4: {}x{}, {} frames @ {} fps",
-        width,
-        height,
-        frames.len(),
-        fps
+        width, height, video.frame_count, fps
     );
 
     // HW エンコーダ候補を構築
@@ -288,16 +341,6 @@ pub fn encode_mp4(
     if candidates.is_empty() {
         anyhow::bail!("No H.264 HW encoder available (h264_nvenc / h264_amf / h264_qsv)");
     }
-
-    // raw フレームを一時ファイルに書き出す
-    let temp_dir = output_path.parent().unwrap_or(Path::new("."));
-    let raw_path = temp_dir.join("_temp_frames.raw");
-    let mut raw_data = Vec::new();
-    for (data, _, _) in frames {
-        raw_data.extend_from_slice(data);
-    }
-    std::fs::write(&raw_path, &raw_data)
-        .context("Failed to write temp raw frames")?;
 
     // 候補を順に試行
     let mut last_error = None;
@@ -313,8 +356,16 @@ pub fn encode_mp4(
             "-pix_fmt", "rgba",
             "-s", &format!("{}x{}", width, height),
             "-r", &fps.to_string(),
-            "-i", &raw_path.to_string_lossy(),
-            "-an", "-sn", "-dn",
+            "-i", "-", // フレームは stdin から流し込む
+        ]);
+        if let Some(audio) = audio {
+            cmd.arg("-i").arg(audio);
+            cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-shortest"]);
+        } else {
+            cmd.arg("-an");
+        }
+        cmd.args([
+            "-sn", "-dn",
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
         ]);
@@ -323,19 +374,14 @@ pub fn encode_mp4(
         }
         cmd.arg(output_path);
 
-        match cmd.output() {
+        match run_with_frames(cmd, video) {
             Ok(output) if output.status.success() => {
                 log::info!("MP4 encode succeeded with {}", candidate.label);
-                let _ = std::fs::remove_file(&raw_path);
                 return Ok(());
             }
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                log::warn!(
-                    "MP4 encode failed with {}: {}",
-                    candidate.label,
-                    stderr
-                );
+                log::warn!("MP4 encode failed with {}: {}", candidate.label, stderr);
                 last_error = Some(format!("{}: {}", candidate.label, stderr));
             }
             Err(e) => {
@@ -345,72 +391,61 @@ pub fn encode_mp4(
         }
     }
 
-    let _ = std::fs::remove_file(&raw_path);
     anyhow::bail!(
         "MP4 encode failed with all HW encoder candidates. Last error: {}",
         last_error.unwrap_or_default()
     );
 }
 
-/// Encode frames as GIF using gifski.
-/// ffmpeg を経由せず、メモリ上の RGBA フレームから直接 GIF を生成する。
-///   - プロセス起動ゼロ、ディスクI/Oゼロ
+/// GIF のサイズ制限リトライで使う縮小率 (100% → 75% → 50% → 37% → 25%)
+const GIF_SCALE_STEPS: &[f64] = &[1.0, 0.75, 0.5, 0.375, 0.25];
+
+/// 縮小率から偶数に丸めた出力サイズを求める
+fn scaled_size(video: &SpooledVideo, scale: f64) -> (u32, u32) {
+    let w = ((video.width as f64 * scale) as u32).max(2) & !1;
+    let h = ((video.height as f64 * scale) as u32).max(2) & !1;
+    (w, h)
+}
+
+/// 出力がサイズ上限を超えていて、まだ縮小の余地があるか
+fn exceeds_limit(output_path: &Path, max_size_bytes: Option<u64>, scale: f64) -> bool {
+    let Some(max_size) = max_size_bytes else {
+        return false;
+    };
+    let file_size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    if file_size > max_size && scale > 0.25 {
+        log::info!(
+            "GIF size {} bytes exceeds limit {} bytes, scaling down...",
+            file_size, max_size
+        );
+        return true;
+    }
+    false
+}
+
+/// Encode spooled frames as GIF using gifski.
+///   - プロセス起動ゼロ
 ///   - Collector (フレーム投入) と Writer (エンコード) がマルチスレッドで並列動作
-///   - fast モードで高速量子化
+///   - フレームはスプールから 1 枚ずつ読むので RAM に全フレームを載せない
 pub fn encode_gif(
-    _ffmpeg_path: &Path,
-    frames: &[(Vec<u8>, u32, u32)],
+    video: &SpooledVideo,
     fps: u32,
     output_path: &Path,
     max_size_bytes: Option<u64>,
 ) -> Result<()> {
-    if frames.is_empty() {
-        anyhow::bail!("No frames to encode");
-    }
-
-    let (_, orig_w, orig_h) = &frames[0];
-    let orig_w = *orig_w;
-    let orig_h = *orig_h;
-
-    if orig_w < 2 || orig_h < 2 {
-        anyhow::bail!(
-            "Frame dimensions too small for encoding: {}x{} (minimum 2x2)",
-            orig_w,
-            orig_h
-        );
-    }
-
-    // サイズ制限がある場合、解像度を段階的に下げてリトライ
-    // 100% → 75% → 50% → 37% → 25%
-    let scale_steps: &[f64] = &[1.0, 0.75, 0.5, 0.375, 0.25];
-
-    for &scale in scale_steps {
-        let w = ((orig_w as f64 * scale) as u32).max(2) & !1; // 偶数に丸める
-        let h = ((orig_h as f64 * scale) as u32).max(2) & !1;
-
+    check_video(video)?;
+    for &scale in GIF_SCALE_STEPS {
+        let (w, h) = scaled_size(video, scale);
         log::info!(
             "Encoding GIF (gifski): {}x{} (scale {:.0}%), {} frames @ {} fps",
-            w, h, scale * 100.0, frames.len(), fps,
+            w, h, scale * 100.0, video.frame_count, fps,
         );
-
-        encode_gif_once(frames, fps, output_path, w, h)?;
-
-        // サイズ制限チェック
-        if let Some(max_size) = max_size_bytes {
-            let file_size = std::fs::metadata(output_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            if file_size > max_size && scale > 0.25 {
-                log::info!(
-                    "GIF size {} bytes exceeds limit {} bytes, scaling down...",
-                    file_size, max_size,
-                );
-                continue;
-            }
+        encode_gif_once(video, fps, output_path, w, h)?;
+        if exceeds_limit(output_path, max_size_bytes, scale) {
+            continue;
         }
         break;
     }
-
     log::info!("GIF encoding complete: {}", output_path.display());
     Ok(())
 }
@@ -418,7 +453,7 @@ pub fn encode_gif(
 /// gifski による 1 回分の GIF エンコード。
 /// gifski の width/height 指定でリサイズされるため、元フレームをそのまま渡せる。
 fn encode_gif_once(
-    frames: &[(Vec<u8>, u32, u32)],
+    video: &SpooledVideo,
     fps: u32,
     output_path: &Path,
     target_width: u32,
@@ -435,16 +470,18 @@ fn encode_gif_once(
     let (collector, writer) = gifski::new(settings)
         .map_err(|e| anyhow::anyhow!("Failed to create gifski encoder: {}", e))?;
 
-    // フレームデータを Collector に投入するスレッド
-    let frames_owned: Vec<(Vec<u8>, u32, u32)> = frames.to_vec();
+    // フレームをスプールから読み出して Collector に投入するスレッド
+    let frames = video.frames()?;
+    let (w, h) = (video.width as usize, video.height as usize);
     let collector_thread = std::thread::spawn(move || -> Result<()> {
-        for (i, (data, w, h)) in frames_owned.iter().enumerate() {
-            // RGBA u8 スライスを RGBA8 ピクセル列に変換
+        for (i, data) in frames.enumerate() {
+            let data = data?;
             let pixels: Vec<rgb::RGBA8> = data
                 .chunks_exact(4)
                 .map(|c| rgb::RGBA8::new(c[0], c[1], c[2], c[3]))
                 .collect();
-            let frame = imgref::ImgVec::new(pixels, *w as usize, *h as usize);
+            drop(data);
+            let frame = imgref::ImgVec::new(pixels, w, h);
             let timestamp = i as f64 / fps as f64;
             collector
                 .add_frame_rgba(i, frame, timestamp)
@@ -472,57 +509,30 @@ fn encode_gif_once(
         .context("Failed to spawn gifski writer thread")?;
 
     // 両スレッドの完了を待つ
-    collector_thread
+    let collected = collector_thread
         .join()
-        .map_err(|_| anyhow::anyhow!("Collector thread panicked"))??;
+        .map_err(|_| anyhow::anyhow!("Collector thread panicked"))?;
     writer_thread
         .join()
         .map_err(|_| anyhow::anyhow!("Writer thread panicked"))??;
-
-    Ok(())
+    collected
 }
 
-/// Encode frames as WebM (VP9) using FFmpeg.
+/// Encode spooled frames as WebM (VP9) using FFmpeg.
 pub fn encode_webm(
     ffmpeg_path: &Path,
-    frames: &[(Vec<u8>, u32, u32)],
+    video: &SpooledVideo,
     fps: u32,
     output_path: &Path,
     max_size_bytes: Option<u64>,
+    audio: Option<&Path>,
 ) -> Result<()> {
-    if frames.is_empty() {
-        anyhow::bail!("No frames to encode");
-    }
-
-    let (_, width, height) = &frames[0];
-    let width = *width;
-    let height = *height;
-
-    if width < 2 || height < 2 {
-        anyhow::bail!(
-            "Frame dimensions too small for encoding: {}x{} (minimum 2x2)",
-            width,
-            height
-        );
-    }
-
+    check_video(video)?;
+    let (width, height) = (video.width, video.height);
     log::info!(
         "Encoding WebM: {}x{}, {} frames @ {} fps",
-        width,
-        height,
-        frames.len(),
-        fps
+        width, height, video.frame_count, fps
     );
-
-    let temp_dir = output_path.parent().unwrap_or(Path::new("."));
-    let raw_path = temp_dir.join("_temp_frames_webm.raw");
-
-    let mut raw_data = Vec::new();
-    for (data, _, _) in frames {
-        raw_data.extend_from_slice(data);
-    }
-    std::fs::write(&raw_path, &raw_data)
-        .context("Failed to write temp raw frames")?;
 
     let vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
@@ -531,26 +541,33 @@ pub fn encode_webm(
     loop {
         let _ = std::fs::remove_file(output_path);
         let mut webm_cmd = cpu_throttled_command(ffmpeg_path);
-        let result = webm_cmd
+        webm_cmd.args([
+            "-y",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgba",
+            "-s", &format!("{}x{}", width, height),
+            "-r", &fps.to_string(),
+            "-i", "-", // フレームは stdin から流し込む
+        ]);
+        if let Some(audio) = audio {
+            webm_cmd.arg("-i").arg(audio);
+            webm_cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "libopus", "-b:a", "128k", "-shortest"]);
+        } else {
+            webm_cmd.arg("-an");
+        }
+        webm_cmd
             .args([
-                "-y",
-                "-f", "rawvideo",
-                "-pix_fmt", "rgba",
-                "-s", &format!("{}x{}", width, height),
-                "-r", &fps.to_string(),
-                "-i", &raw_path.to_string_lossy(),
                 "-vf", vf,
                 "-c:v", "libvpx-vp9",
                 "-pix_fmt", "yuv420p",
                 "-crf", &crf.to_string(),
                 "-b:v", "0",
                 &output_path.to_string_lossy(),
-            ])
-            .output()
+            ]);
+        let result = run_with_frames(webm_cmd, video)
             .context("Failed to run ffmpeg for WebM")?;
 
         if !result.status.success() {
-            let _ = std::fs::remove_file(&raw_path);
             let stderr = String::from_utf8_lossy(&result.stderr);
             anyhow::bail!("FFmpeg WebM encoding failed: {}", stderr);
         }
@@ -563,24 +580,20 @@ pub fn encode_webm(
                 crf += 5;
                 log::info!(
                     "WebM size {} exceeds limit {}, retrying at CRF {}",
-                    file_size,
-                    max_size,
-                    crf
+                    file_size, max_size, crf
                 );
                 continue;
             }
         }
         break;
     }
-
-    let _ = std::fs::remove_file(&raw_path);
     Ok(())
 }
 
 /// image クレート (NeuQuant) による高速 GIF エンコード。
-/// プロセス起動ゼロ、シンプルな量子化で爆速。
+/// プロセス起動ゼロ、シンプルな量子化で爆速。フレームはスプールから 1 枚ずつ読む。
 pub fn encode_gif_fast(
-    frames: &[(Vec<u8>, u32, u32)],
+    video: &SpooledVideo,
     fps: u32,
     output_path: &Path,
     max_size_bytes: Option<u64>,
@@ -589,28 +602,18 @@ pub fn encode_gif_fast(
     use image::imageops::FilterType;
     use image::{Delay, Frame};
 
-    if frames.is_empty() {
-        anyhow::bail!("No frames to encode");
-    }
-
-    let (_, orig_w, orig_h) = &frames[0];
-    let orig_w = *orig_w;
-    let orig_h = *orig_h;
-
-    // サイズ制限がある場合、解像度を段階的に下げてリトライ
-    let scale_steps: &[f64] = &[1.0, 0.75, 0.5, 0.375, 0.25];
+    check_video(video)?;
+    let (fw, fh) = (video.width, video.height);
 
     // GIF のフレーム遅延は 1/100 秒単位
     let delay_cs = (100.0 / fps as f64).round() as u32;
     let delay = Delay::from_numer_denom_ms(delay_cs * 10, 1);
 
-    for &scale in scale_steps {
-        let w = ((orig_w as f64 * scale) as u32).max(2) & !1;
-        let h = ((orig_h as f64 * scale) as u32).max(2) & !1;
-
+    for &scale in GIF_SCALE_STEPS {
+        let (w, h) = scaled_size(video, scale);
         log::info!(
             "Encoding GIF (fast/NeuQuant): {}x{} (scale {:.0}%), {} frames @ {} fps",
-            w, h, scale * 100.0, frames.len(), fps,
+            w, h, scale * 100.0, video.frame_count, fps,
         );
 
         let file = std::fs::File::create(output_path)
@@ -620,36 +623,23 @@ pub fn encode_gif_fast(
             .set_repeat(Repeat::Infinite)
             .context("Failed to set GIF repeat")?;
 
-        let gif_frames: Vec<Frame> = frames
-            .iter()
-            .map(|(data, fw, fh)| {
-                let buf: RgbaImage = ImageBuffer::from_raw(*fw, *fh, data.clone())
-                    .expect("Failed to create image buffer");
-                if w == *fw && h == *fh {
-                    Frame::from_parts(buf, 0, 0, delay.clone())
-                } else {
-                    let resized = image::imageops::resize(&buf, w, h, FilterType::Triangle);
-                    Frame::from_parts(resized, 0, 0, delay.clone())
-                }
-            })
-            .collect();
+        for data in video.frames()? {
+            let data = data?;
+            let img = if w == fw && h == fh {
+                RgbaImage::from_raw(fw, fh, data).context("Failed to create image buffer")?
+            } else {
+                let view = ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(fw, fh, &data[..])
+                    .context("Failed to create image buffer")?;
+                image::imageops::resize(&view, w, h, FilterType::Triangle)
+            };
+            encoder
+                .encode_frame(Frame::from_parts(img, 0, 0, delay))
+                .context("Failed to encode GIF frame")?;
+        }
+        drop(encoder);
 
-        encoder
-            .encode_frames(gif_frames)
-            .context("Failed to encode GIF frames")?;
-
-        // サイズ制限チェック
-        if let Some(max_size) = max_size_bytes {
-            let file_size = std::fs::metadata(output_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            if file_size > max_size && scale > 0.25 {
-                log::info!(
-                    "GIF (fast) size {} bytes exceeds limit {} bytes, scaling down...",
-                    file_size, max_size,
-                );
-                continue;
-            }
+        if exceeds_limit(output_path, max_size_bytes, scale) {
+            continue;
         }
         break;
     }
@@ -661,20 +651,21 @@ pub fn encode_gif_fast(
 /// Encode video in the given format.
 pub fn encode_video(
     ffmpeg_path: &Path,
-    frames: &[(Vec<u8>, u32, u32)],
+    video: &SpooledVideo,
     fps: u32,
     output_path: &Path,
     max_size_bytes: Option<u64>,
     format: &str,
     gif_mode: GifQualityMode,
+    audio: Option<&Path>,
 ) -> Result<()> {
     match format.to_uppercase().as_str() {
-        "MP4" => encode_mp4(ffmpeg_path, frames, fps, output_path, max_size_bytes),
+        "MP4" => encode_mp4(ffmpeg_path, video, fps, output_path, max_size_bytes, audio),
         "GIF" => match gif_mode {
-            GifQualityMode::Quality => encode_gif(ffmpeg_path, frames, fps, output_path, max_size_bytes),
-            GifQualityMode::Fast => encode_gif_fast(frames, fps, output_path, max_size_bytes),
+            GifQualityMode::Quality => encode_gif(video, fps, output_path, max_size_bytes),
+            GifQualityMode::Fast => encode_gif_fast(video, fps, output_path, max_size_bytes),
         },
-        "WEBM" => encode_webm(ffmpeg_path, frames, fps, output_path, max_size_bytes),
+        "WEBM" => encode_webm(ffmpeg_path, video, fps, output_path, max_size_bytes, audio),
         _ => anyhow::bail!("Unsupported video format: {}", format),
     }
 }

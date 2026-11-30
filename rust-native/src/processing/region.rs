@@ -1,5 +1,3 @@
-use crate::capture::screen::ScreenFrame;
-
 /// A rectangular region on screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CaptureRegion {
@@ -33,28 +31,4 @@ impl CaptureRegion {
         }
     }
 
-    /// Extract this region from a full screen frame.
-    /// Returns (rgba_data, actual_width, actual_height) after clamping to screen bounds.
-    pub fn extract_from_frame(&self, frame: &ScreenFrame) -> (Vec<u8>, u32, u32) {
-        let region = self.clamp_to_screen(frame.width, frame.height);
-        let mut out = Vec::with_capacity((region.width * region.height * 4) as usize);
-
-        for row in 0..region.height {
-            let src_y = (region.y + row) as usize;
-            let src_x_start = region.x as usize;
-            let src_offset = (src_y * frame.width as usize + src_x_start) * 4;
-            let row_bytes = (region.width as usize) * 4;
-            let src_row = &frame.data[src_offset..src_offset + row_bytes];
-
-            // Convert BGRA -> RGBA
-            for pixel in src_row.chunks_exact(4) {
-                out.push(pixel[2]); // R
-                out.push(pixel[1]); // G
-                out.push(pixel[0]); // B
-                out.push(pixel[3]); // A
-            }
-        }
-
-        (out, region.width, region.height)
-    }
 }

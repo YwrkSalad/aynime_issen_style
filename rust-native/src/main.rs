@@ -8,6 +8,7 @@ mod overlay;
 mod processing;
 
 use crate::capture::anime_title;
+use crate::capture::audio::AudioRecorder;
 use crate::capture::screen::ScreenCapturer;
 use crate::config::AppConfig;
 use crate::hotkey::{HotkeyAction, HotkeyReceiver};
@@ -20,6 +21,7 @@ use crate::overlay::window::{
 use crate::processing::clipboard;
 use crate::processing::ensure_tools;
 use crate::processing::export;
+use crate::processing::spool::FrameSpool;
 use crate::processing::region::CaptureRegion;
 
 use anyhow::Result;
@@ -75,10 +77,15 @@ struct AynimeApp {
     screen_size: (u32, u32),
 
     is_recording: bool,
-    recorded_frames: Vec<(Vec<u8>, u32, u32)>,
+    /// 録画中フレームのディスクスプール (RAM に全フレームを溜めない)
+    frame_spool: Option<FrameSpool>,
     record_start: Option<Instant>,
     record_fps: u32,
     last_frame_time: Option<Instant>,
+    /// 録画中の音声レコーダ (音声録音が有効な場合のみ)
+    audio_recorder: Option<AudioRecorder>,
+    /// 現在の録音が音声のみ (MP3/WAV/FLAC) で開始されたか
+    audio_only_session: bool,
 
     output_dir: PathBuf,
     ffmpeg_path: PathBuf,
@@ -182,9 +189,11 @@ impl AynimeApp {
             region: CaptureRegion::new(0, 0, screen_size.0, screen_size.1),
             screen_size,
             is_recording: false,
-            recorded_frames: Vec::new(),
+            frame_spool: None,
             record_start: None,
             record_fps: config.default_fps,
+            audio_recorder: None,
+            audio_only_session: false,
             last_frame_time: None,
             output_dir: ensure_tools::default_output_dir(),
             ffmpeg_path,
@@ -267,8 +276,14 @@ impl AynimeApp {
         }
     }
 
+    /// 録画/録音系の形式か (動画 or 音声のみ)。静止画以外なら true。
     fn is_video_format(&self) -> bool {
-        self.config.is_video_format(&self.export_format)
+        self.config.is_video_format(&self.export_format) || self.is_audio_only()
+    }
+
+    /// 音声のみの形式か (MP3 / WAV / FLAC)
+    fn is_audio_only(&self) -> bool {
+        self.config.is_audio_format(&self.export_format)
     }
 
     fn schedule_capturer_reinit(&mut self) {
@@ -355,10 +370,9 @@ impl AynimeApp {
 
         overlay::window::hide_cursor();
         for _ in 0..3 {
-            match capturer.capture_frame() {
-                Ok(Some(frame)) => {
+            match capturer.capture_region(&self.region, 100) {
+                Ok(Some((rgba, w, h))) => {
                     overlay::window::show_cursor();
-                    let (rgba, w, h) = self.region.extract_from_frame(&frame);
                     // Copy to clipboard
                     if let Err(e) = clipboard::copy_rgba_to_clipboard(&rgba, w, h) {
                         log::warn!("Clipboard copy failed: {}", e);
@@ -422,10 +436,36 @@ impl AynimeApp {
 
     fn start_recording(&mut self) {
         self.refresh_anime_title();
+        self.frame_spool = None;
+        if !self.is_audio_only() {
+            let spool_path = std::env::temp_dir().join(format!(
+                "aynime-issen-{}-{}.raw",
+                std::process::id(),
+                nime_timestamp()
+            ));
+            match FrameSpool::create(&spool_path) {
+                Ok(spool) => self.frame_spool = Some(spool),
+                Err(e) => {
+                    log::error!("Failed to create frame spool: {:#}", e);
+                    self.status_message = format!("録画を開始できません: {:#}", e);
+                    return;
+                }
+            }
+        }
         self.is_recording = true;
-        self.recorded_frames.clear();
         self.record_start = Some(Instant::now());
         self.last_frame_time = None;
+        self.audio_recorder = if self.records_audio() {
+            Some(AudioRecorder::start())
+        } else {
+            None
+        };
+        self.audio_only_session = self.is_audio_only();
+        if self.audio_only_session {
+            log::info!("Audio-only recording started ({})", self.export_format);
+            self.status_message = "録音中...".to_string();
+            return;
+        }
         if self.config.hide_cursor_on_record {
             overlay::window::hide_cursor();
             self.cursor_proxy.show();
@@ -441,18 +481,42 @@ impl AynimeApp {
 
     fn stop_recording(&mut self) {
         self.is_recording = false;
+        let audio_recorder = self.audio_recorder.take();
+
+        if self.audio_only_session {
+            self.stop_audio_only(audio_recorder);
+            return;
+        }
+
         if self.config.hide_cursor_on_record {
             self.cursor_proxy.hide();
             overlay::window::show_cursor();
         }
-        let frame_count = self.recorded_frames.len();
 
-        if frame_count == 0 {
-            self.status_message = "動画の保存には最低でも 2 フレーム必要だよ".to_string();
+        let Some(mut spool) = self.frame_spool.take() else {
             return;
+        };
+        if spool.is_empty() {
+            self.status_message = "動画の保存には最低でも 2 フレーム必要だよ".to_string();
+            return; // spool の Drop で一時ファイルも消える
         }
 
-        let frames = std::mem::take(&mut self.recorded_frames);
+        // 最後のフレームを延長して映像の長さを録画時間に合わせる
+        if let Some(start) = self.record_start {
+            let target = (start.elapsed().as_secs_f64() * self.record_fps as f64).round() as usize;
+            spool.pad_to(target);
+        }
+        let frame_count = spool.len();
+
+        let audio_clip = audio_recorder.and_then(|r| match r.finish() {
+            Ok(clip) if clip.duration_secs() > 0.0 => Some(clip),
+            Ok(_) => None,
+            Err(e) => {
+                log::warn!("Audio capture failed, saving without audio: {:#}", e);
+                None
+            }
+        });
+
         let ffmpeg_path = self.ffmpeg_path.clone();
         let output_dir = self.output_dir.clone();
         let fps = self.record_fps;
@@ -471,9 +535,34 @@ impl AynimeApp {
 
         std::thread::spawn(move || {
             let p = output_dir.join(format!("{}.{}", filestem, ext));
-            let result =
-                export::encode_video(&ffmpeg_path, &frames, fps, &p, Some(max_bytes), &format, gif_mode)
-                    .map(|_| p);
+            let wav_path = output_dir.join("_temp_audio.wav");
+            let audio = audio_clip.and_then(|clip| match clip.write_wav(&wav_path) {
+                Ok(()) => Some(wav_path.clone()),
+                Err(e) => {
+                    log::warn!("Failed to write temp WAV: {:#}", e);
+                    None
+                }
+            });
+            // 書き込み待ちフレームの flush はここ (UI スレッド外) で行う
+            let result = spool
+                .finish()
+                .and_then(|video| {
+                    export::encode_video(
+                        &ffmpeg_path,
+                        &video,
+                        fps,
+                        &p,
+                        Some(max_bytes),
+                        &format,
+                        gif_mode,
+                        audio.as_deref(),
+                    )
+                    // video の Drop でスプールファイルを削除
+                })
+                .map(|_| p);
+            if audio.is_some() {
+                let _ = std::fs::remove_file(&wav_path);
+            }
 
             let mut s = status.lock().unwrap();
             match result {
@@ -534,7 +623,73 @@ impl AynimeApp {
         }
     }
 
+    /// 音声も録音する設定か (GIF は音声を持てないので対象外、音声のみ形式は常に録音)
+    fn records_audio(&self) -> bool {
+        self.is_audio_only()
+            || (self.config.record_audio && !self.export_format.eq_ignore_ascii_case("GIF"))
+    }
+
+    /// 音声のみ録音の停止 → 変換 → クリップボード
+    fn stop_audio_only(&mut self, recorder: Option<AudioRecorder>) {
+        let clip = match recorder.map(|r| r.finish()) {
+            Some(Ok(clip)) if clip.duration_secs() > 0.0 => clip,
+            Some(Err(e)) => {
+                log::error!("Audio capture failed: {:#}", e);
+                self.status_message = format!("録音に失敗: {:#}", e);
+                return;
+            }
+            _ => {
+                self.status_message = "録音できた音声がありません".to_string();
+                return;
+            }
+        };
+
+        let ffmpeg_path = self.ffmpeg_path.clone();
+        let output_dir = self.output_dir.clone();
+        let format = self.export_format.clone();
+        let ext = export::format_extension(&format).to_string();
+        let status = self.encode_status.clone();
+        let _ = std::fs::create_dir_all(&output_dir);
+        let filestem = make_filename_stem(&self.detected_anime);
+        let secs = clip.duration_secs();
+
+        let msg = format!("収納中... ({:.1}秒の音声)", secs);
+        *status.lock().unwrap() = EncodeStatus::Encoding(msg.clone());
+        self.status_message = msg;
+
+        std::thread::spawn(move || {
+            let p = output_dir.join(format!("{}.{}", filestem, ext));
+            let wav_path = output_dir.join("_temp_audio.wav");
+            let result = clip
+                .write_wav(&wav_path)
+                .and_then(|_| export::encode_audio(&ffmpeg_path, &wav_path, &p, &format))
+                .map(|_| p);
+            let _ = std::fs::remove_file(&wav_path);
+
+            let mut s = status.lock().unwrap();
+            match result {
+                Ok(p) => {
+                    if let Err(e) = clipboard::copy_file_to_clipboard(&p) {
+                        log::warn!("Failed to copy file to clipboard: {}", e);
+                    }
+                    *s = EncodeStatus::Done(format!(
+                        "クリップボードに「収納」しました: {}",
+                        p.display()
+                    ));
+                }
+                Err(e) => {
+                    log::error!("Audio encode error: {:#}", e);
+                    *s = EncodeStatus::Error(format!("収納に失敗: {:#}", e));
+                }
+            }
+        });
+    }
+
+    /// 最後のフレームを複製して、フレーム数を `target` まで増やす
     fn record_frame(&mut self) {
+        if self.audio_only_session {
+            return;
+        }
         if !self.ensure_capturer() {
             return;
         }
@@ -551,12 +706,29 @@ impl AynimeApp {
             }
         }
 
-        let frame_result = capturer.capture_frame();
+        // UI スレッドをブロックしないよう待ち時間 0 で取得する。
+        // 画面が静止していて新しいフレームが無い場合は None になる。
+        let frame_result = capturer.capture_region(&self.region, 0);
+        if let Err(e) = &frame_result {
+            log::warn!("Frame capture failed: {:#}", e);
+        }
 
-        if let Ok(Some(frame)) = frame_result {
-            let (rgba, w, h) = self.region.extract_from_frame(&frame);
-            if w >= 2 && h >= 2 {
-                self.recorded_frames.push((rgba, w, h));
+        let Some(spool) = self.frame_spool.as_mut() else {
+            return;
+        };
+
+        // 画面が静止していて取れなかったコマは、次のフレームが来た時 (または停止時) に
+        // 直前のフレームで埋め、映像のタイムラインを壁時計 (= 音声) に合わせる。
+        let idx = self
+            .record_start
+            .map(|start| (now.duration_since(start).as_secs_f64() * self.record_fps as f64) as usize)
+            .unwrap_or(0);
+
+        if let Ok(Some((rgba, w, h))) = frame_result {
+            // 同じコマ枠に 2 枚目が来た場合は捨てる (タイムラインを伸ばさない)
+            if w >= 2 && h >= 2 && spool.len() <= idx {
+                spool.pad_to(idx);
+                spool.push(rgba, w, h);
                 self.last_frame_time = Some(now);
             }
         }
@@ -629,7 +801,15 @@ impl eframe::App for AynimeApp {
         if self.is_recording {
             self.cursor_proxy.update_position();
             self.record_frame();
-            ctx.request_repaint();
+            // 常時全力で再描画せず、次のコマ取得タイミングで起こす
+            // (カーソル代理表示の追従のため最低でも ~60Hz 相当は維持)
+            let interval = std::time::Duration::from_secs_f64(1.0 / self.record_fps.max(1) as f64);
+            let wake = if self.config.hide_cursor_on_record {
+                interval.min(std::time::Duration::from_millis(16))
+            } else {
+                interval
+            };
+            ctx.request_repaint_after(wake);
         }
 
         // ── Mini mode opacity ──────────────────────────────────────
@@ -717,7 +897,7 @@ impl AynimeApp {
             }
         });
 
-        if self.is_video_format() {
+        if self.is_video_format() && !self.is_audio_only() {
             ui.horizontal(|ui| {
                 ui.label("FPS:");
                 let mut fps = self.record_fps as f32;
@@ -785,11 +965,15 @@ impl AynimeApp {
 
                     if let Some(start) = self.record_start {
                         let elapsed = start.elapsed().as_secs_f32();
-                        ui.label(format!(
-                            "{:.1}秒 / {}フレーム",
-                            elapsed,
-                            self.recorded_frames.len()
-                        ));
+                        if self.audio_only_session {
+                            ui.label(format!("{:.1}秒 録音中", elapsed));
+                        } else {
+                            ui.label(format!(
+                                "{:.1}秒 / {}フレーム",
+                                elapsed,
+                                self.frame_spool.as_ref().map_or(0, |s| s.len())
+                            ));
+                        }
                     }
                 }
             });
@@ -960,6 +1144,31 @@ impl AynimeApp {
             });
 
             ui.add_space(4.0);
+
+            // ── Audio formats ───────────────────────────────────
+            ui.label("音声フォーマット (PCの音声のみ録音):");
+            let all_audio = ["MP3", "WAV", "FLAC"];
+            ui.horizontal_wrapped(|ui| {
+                for fmt in &all_audio {
+                    let enabled = self
+                        .config
+                        .audio_formats
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(fmt));
+                    let mut checked = enabled;
+                    if ui.checkbox(&mut checked, *fmt).changed() {
+                        if checked && !enabled {
+                            self.config.audio_formats.push(fmt.to_string());
+                        } else if !checked {
+                            self.config
+                                .audio_formats
+                                .retain(|f| !f.eq_ignore_ascii_case(fmt));
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
             ui.separator();
 
             // ── Default format ──────────────────────────────────
@@ -1009,6 +1218,12 @@ impl AynimeApp {
             ui.checkbox(
                 &mut self.config.hide_cursor_on_record,
                 "録画中にカーソルを隠す (カスタムカーソル対策)",
+            );
+
+            // ── Record audio ───────────────────────────────────
+            ui.checkbox(
+                &mut self.config.record_audio,
+                "録画時にPCの音声も録音する (MP4 / WebM のみ)",
             );
 
             ui.add_space(4.0);

@@ -32,6 +32,8 @@ pub struct AppConfig {
     pub still_formats: Vec<String>,
     /// Enabled video/animation formats
     pub video_formats: Vec<String>,
+    /// Enabled audio-only formats (システム音声のみ録音)
+    pub audio_formats: Vec<String>,
     /// Max file size presets in MB (shown as selectable options)
     pub max_size_presets_mb: Vec<f32>,
     /// Default max file size in MB
@@ -44,28 +46,24 @@ pub struct AppConfig {
     pub gif_quality_mode: GifQualityMode,
     /// 録画中にシステムカーソルを非表示にする (カスタムカーソル対策)
     pub hide_cursor_on_record: bool,
+    /// 録画時にシステム音声 (既定の再生デバイスのループバック) も録音する (MP4/WebM のみ)
+    pub record_audio: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            still_formats: vec![
-                "PNG".into(),
-                "WebP".into(),
-                "JPEG".into(),
-                "BMP".into(),
-            ],
-            video_formats: vec![
-                "GIF".into(),
-                "MP4".into(),
-                "WebM".into(),
-            ],
+            // 初期表示は WebP / GIF / FLAC のみ (他は設定タブで有効化できる)
+            still_formats: vec!["WebP".into()],
+            video_formats: vec!["GIF".into()],
+            audio_formats: vec!["FLAC".into()],
             max_size_presets_mb: vec![2.0, 4.0, 8.0, 10.0, 25.0, 50.0],
             default_max_size_mb: 8.0,
             default_fps: 15,
-            default_format: "PNG".into(),
+            default_format: "WebP".into(),
             gif_quality_mode: GifQualityMode::Quality,
             hide_cursor_on_record: false,
+            record_audio: true,
         }
     }
 }
@@ -75,7 +73,8 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         match fs::read_to_string(&path) {
-            Ok(json) => match serde_json::from_str(&json) {
+            // メモ帳などで保存すると UTF-8 BOM が付くことがあるので除去してからパースする
+            Ok(json) => match serde_json::from_str(json.trim_start_matches('\u{feff}')) {
                 Ok(config) => {
                     log::info!("Config loaded from {}", path.display());
                     config
@@ -134,7 +133,13 @@ impl AppConfig {
     pub fn all_formats(&self) -> Vec<String> {
         let mut all = self.still_formats.clone();
         all.extend(self.video_formats.clone());
+        all.extend(self.audio_formats.clone());
         all
+    }
+
+    /// Check if a format name is an audio-only format.
+    pub fn is_audio_format(&self, name: &str) -> bool {
+        self.audio_formats.iter().any(|f| f.eq_ignore_ascii_case(name))
     }
 
     /// Check if a format name is a video format.
